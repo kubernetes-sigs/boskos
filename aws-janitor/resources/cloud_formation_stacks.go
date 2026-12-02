@@ -22,46 +22,53 @@ import (
 	"strings"
 	"time"
 
+	aws2 "github.com/aws/aws-sdk-go-v2/aws"
 	cfv2 "github.com/aws/aws-sdk-go-v2/service/cloudformation"
 	cfv2types "github.com/aws/aws-sdk-go-v2/service/cloudformation/types"
 
 	"github.com/pkg/errors"
 	"github.com/sirupsen/logrus"
-	kerrors "k8s.io/apimachinery/pkg/util/errors"
 )
+
+type cloudFormationClient interface {
+	cfv2.ListStacksAPIClient
+	cfv2.DescribeStacksAPIClient
+	UpdateTerminationProtection(context.Context, *cfv2.UpdateTerminationProtectionInput, ...func(*cfv2.Options)) (*cfv2.UpdateTerminationProtectionOutput, error)
+	DeleteStack(context.Context, *cfv2.DeleteStackInput, ...func(*cfv2.Options)) (*cfv2.DeleteStackOutput, error)
+}
 
 // Cloud Formation Stacks
 type CloudFormationStacks struct{}
 
-func (CloudFormationStacks) fetchTags(svc *cfv2.Client, stackID string) (Tags, error) {
-	tags := make(Tags)
-	var errs []error
-
-	describeErr := DescribeStacksPages(svc, &cfv2.DescribeStacksInput{StackName: &stackID},
+func describeCloudFormationStack(svc cfv2.DescribeStacksAPIClient, stackID string) (*cfv2types.Stack, error) {
+	var stacks []cfv2types.Stack
+	err := DescribeStacksPages(svc, &cfv2.DescribeStacksInput{StackName: &stackID},
 		func(page *cfv2.DescribeStacksOutput, _ bool) bool {
-			for _, stack := range page.Stacks {
-				if *stack.StackId != stackID {
-					errs = append(errs, fmt.Errorf("unexpected stack id in DescribeStacks output: %s", *stack.StackId))
-					continue
-				}
-				for _, t := range stack.Tags {
-					tags.Add(t.Key, t.Value)
-				}
-			}
+			stacks = append(stacks, page.Stacks...)
 			return true
 		})
-	if describeErr != nil {
-		errs = append(errs, describeErr)
+	if err != nil {
+		return nil, err
 	}
-	return tags, kerrors.NewAggregate(errs)
+	if len(stacks) != 1 {
+		return nil, fmt.Errorf("expected DescribeStacks to return one stack for %q, got %d", stackID, len(stacks))
+	}
+	if id := aws2.ToString(stacks[0].StackId); id != stackID {
+		return nil, fmt.Errorf("unexpected stack id in DescribeStacks output: %q, expected %q", id, stackID)
+	}
+	return &stacks[0], nil
 }
 
-func (cfs CloudFormationStacks) MarkAndSweep(opts Options, set *Set) error {
-	logger := logrus.WithField("options", opts)
+func (CloudFormationStacks) MarkAndSweep(opts Options, set *Set) error {
 	svc := cfv2.NewFromConfig(*opts.Config, func(opt *cfv2.Options) {
 		opt.Region = opts.Region
 	})
+	return markAndSweepCloudFormationStacks(svc, opts, set)
+}
 
+//nolint:gocognit // Just over the complexity threshold and splitting would make it less readable
+func markAndSweepCloudFormationStacks(svc cloudFormationClient, opts Options, set *Set) error {
+	logger := logrus.WithField("options", opts)
 	var toDelete []*cloudFormationStack // Paged call, defer deletion until we have the whole list.
 
 	pageFunc := func(page *cfv2.ListStacksOutput, _ bool) bool {
@@ -81,15 +88,33 @@ func (cfs CloudFormationStacks) MarkAndSweep(opts Options, set *Set) error {
 			if strings.HasPrefix(*stack.StackName, "StackSet-") {
 				continue
 			}
-			tags, tagErr := cfs.fetchTags(svc, o.arn)
-			if tagErr != nil {
-				logger.Warningf("%s: failed to fetch tags: %v", o.ARN(), tagErr)
+			describeOutput, err := describeCloudFormationStack(svc, o.arn)
+			if err != nil {
+				logger.Warningf("%s: failed to describe stack: %v", o.ARN(), err)
 				continue
+			}
+			o.terminationProtected = aws2.ToBool(describeOutput.EnableTerminationProtection)
+			if o.terminationProtected {
+				if !opts.DisableCloudFormationTerminationProtection {
+					logger.Infof("%s: skipping stack with termination protection enabled", o.ARN())
+					continue
+				}
+				if aws2.ToString(describeOutput.ParentId) != "" {
+					logger.Infof("%s: skipping protected nested stack; termination protection must be disabled on the root stack", o.ARN())
+					continue
+				}
+			}
+			tags := make(Tags)
+			for _, tag := range describeOutput.Tags {
+				tags.Add(tag.Key, tag.Value)
 			}
 			if !set.Mark(opts, o, stack.CreationTime, tags) {
 				continue
 			}
 
+			if o.terminationProtected {
+				logger.Warningf("%s: disabling termination protection before deletion", o.ARN())
+			}
 			logger.Warningf("%s: deleting %T: %s", o.ARN(), o, o.name)
 			if !opts.DryRun {
 				toDelete = append(toDelete, o)
@@ -133,7 +158,7 @@ func (CloudFormationStacks) ListAll(opts Options) (*Set, error) {
 	return set, errors.Wrapf(err, "couldn't describe cloud formation stacks for %q in %q", opts.Account, opts.Region)
 }
 
-func ListStacksPages(svc *cfv2.Client, input *cfv2.ListStacksInput, pageFunc func(stacks *cfv2.ListStacksOutput, _ bool) bool) error {
+func ListStacksPages(svc cfv2.ListStacksAPIClient, input *cfv2.ListStacksInput, pageFunc func(stacks *cfv2.ListStacksOutput, _ bool) bool) error {
 	paginator := cfv2.NewListStacksPaginator(svc, input)
 
 	for paginator.HasMorePages() {
@@ -147,23 +172,23 @@ func ListStacksPages(svc *cfv2.Client, input *cfv2.ListStacksInput, pageFunc fun
 	return nil
 }
 
-func DescribeStacksPages(svc *cfv2.Client, input *cfv2.DescribeStacksInput, pageFunc func(page *cfv2.DescribeStacksOutput, _ bool) bool) error {
+func DescribeStacksPages(svc cfv2.DescribeStacksAPIClient, input *cfv2.DescribeStacksInput, pageFunc func(page *cfv2.DescribeStacksOutput, _ bool) bool) error {
 	paginator := cfv2.NewDescribeStacksPaginator(svc, input)
 
 	for paginator.HasMorePages() {
 		page, err := paginator.NextPage(context.TODO())
 		if err != nil {
-			logrus.Warningf("failed to get page, %v", err)
-		} else {
-			pageFunc(page, false)
+			return err
 		}
+		pageFunc(page, false)
 	}
 	return nil
 }
 
 type cloudFormationStack struct {
-	arn  string
-	name string
+	arn                  string
+	name                 string
+	terminationProtected bool
 }
 
 func (p cloudFormationStack) ARN() string {
@@ -174,7 +199,16 @@ func (p cloudFormationStack) ResourceKey() string {
 	return p.ARN()
 }
 
-func (p cloudFormationStack) delete(svc *cfv2.Client) error {
+func (p cloudFormationStack) delete(svc cloudFormationClient) error {
+	if p.terminationProtected {
+		_, err := svc.UpdateTerminationProtection(context.TODO(), &cfv2.UpdateTerminationProtectionInput{
+			StackName:                   &p.arn,
+			EnableTerminationProtection: aws2.Bool(false),
+		})
+		if err != nil {
+			return errors.Wrap(err, "failed to disable termination protection")
+		}
+	}
 	input := &cfv2.DeleteStackInput{StackName: &p.name}
 	if _, err := svc.DeleteStack(context.TODO(), input); err != nil {
 		return err

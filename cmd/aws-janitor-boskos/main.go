@@ -62,6 +62,8 @@ var (
 	enableS3BucketsClean       = flag.Bool("enable-s3-buckets-clean", false, "If true, clean S3 buckets.")
 	enableS3FilesClean         = flag.Bool("enable-s3-files-clean", false, "If true, clean S3 Files file systems.")
 
+	disableCloudFormationTerminationProtection = flag.Bool("disable-cloudformation-termination-protection", false, "If true, disable termination protection before deleting CloudFormation stacks.")
+
 	excludeTags                common.CommaSeparatedStrings
 	includeTags                common.CommaSeparatedStrings
 	skipResourceRecordSetTypes common.CommaSeparatedStrings
@@ -224,6 +226,8 @@ func cleanResource(res *common.Resource) error {
 		EnableS3FilesClean:         *enableS3FilesClean,
 		CleanEcrRepositories:       cleanEcrRepositories,
 		SkipResourceRecordSetTypes: skipResourceRecordSetTypesSet,
+
+		DisableCloudFormationTerminationProtection: *disableCloudFormationTerminationProtection,
 	}
 
 	logrus.WithField("name", res.Name).Info("beginning cleaning")
