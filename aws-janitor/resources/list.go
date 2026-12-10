@@ -40,6 +40,9 @@ type Options struct {
 	// Whether to actually delete resources, or just report what would be deleted.
 	DryRun bool
 
+	// If true, disable termination protection before deleting CloudFormation stacks.
+	DisableCloudFormationTerminationProtection bool
+
 	// If true, clean target groups.
 	EnableTargetGroupClean bool
 
