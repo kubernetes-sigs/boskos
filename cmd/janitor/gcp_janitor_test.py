@@ -16,6 +16,7 @@
 
 import datetime
 import json
+import subprocess
 import types
 import unittest
 from unittest import mock
@@ -36,14 +37,18 @@ class CleanGCSBucketsTest(unittest.TestCase):
         buckets = [
             {'name': 'artifacts.proj.appspot.com', 'creation_time': '2026-12-10T00:00:00Z'},
             {'name': 'proj_cloudbuild', 'creation_time': '2026-12-10T00:00:00Z'},
+            {'name': 'gcr.proj', 'creation_time': '2026-12-10T00:00:00Z'},
             {'name': 'young-bucket', 'creation_time': '2026-12-11T13:00:00Z'},
             {'name': 'running-ac-bkt', 'creation_time': '2026-12-11T06:00:00Z'},
+            {'name': 'paused-ac-bkt', 'creation_time': '2026-12-11T06:00:00Z'},
             {'name': 'creating-ac-bkt', 'creation_time': '2026-12-11T06:00:00Z'},
             {'name': 'disabled-ac-bkt', 'creation_time': '2026-12-11T06:00:00Z'},
+            {'name': 'zb-bkt', 'creation_time': '2026-12-11T06:00:00Z'},
             {'name': 'empty-ac-bkt', 'creation_time': '2026-12-11T06:00:00Z'},
         ]
         caches_by_bucket = {
             'gs://running-ac-bkt': [{'id': 'running-ac-bkt/us-central1-a', 'state': 'RUNNING'}],
+            'gs://paused-ac-bkt': [{'anywhere_cache_id': 'us-central1-b', 'state': 'PAUSED'}],
             'gs://creating-ac-bkt': [{'id': 'creating-ac-bkt/us-central1-a', 'state': 'CREATING'}],
             'gs://disabled-ac-bkt': [{'id': 'disabled-ac-bkt/us-central1-a', 'state': 'DISABLED'}],
             'gs://empty-ac-bkt': [],
@@ -53,6 +58,8 @@ class CleanGCSBucketsTest(unittest.TestCase):
             if cmd[:4] == ['gcloud', 'storage', 'buckets', 'list']:
                 return json.dumps(buckets).encode()
             if cmd[:5] == ['gcloud', 'storage', 'buckets', 'anywhere-caches', 'list']:
+                if cmd[5] == 'gs://zb-bkt':
+                    raise subprocess.CalledProcessError(1, cmd)
                 return json.dumps(caches_by_bucket[cmd[5]]).encode()
             raise AssertionError('unexpected command: %r' % cmd)
 
@@ -66,10 +73,36 @@ class CleanGCSBucketsTest(unittest.TestCase):
                 'running-ac-bkt/us-central1-a', '--project=proj',
             ]),
             mock.call([
+                'gcloud', 'storage', 'buckets', 'anywhere-caches', 'disable',
+                'paused-ac-bkt/us-central1-b', '--project=proj',
+            ]),
+            mock.call([
+                'gcloud', 'storage', 'rm', '-r',
+                'gs://zb-bkt', '--project=proj', '--quiet',
+            ]),
+            mock.call([
                 'gcloud', 'storage', 'rm', '-r',
                 'gs://empty-ac-bkt', '--project=proj', '--quiet',
             ]),
         ])
+
+    @mock.patch.object(gcp_janitor.subprocess, 'check_call')
+    @mock.patch.object(gcp_janitor.subprocess, 'check_output')
+    @mock.patch.object(gcp_janitor, 'api_enabled', return_value=True)
+    def test_dryrun_and_skip_age_check(self, _mock_api, mock_out, mock_call):
+        gcp_janitor.ARGS = types.SimpleNamespace(dryrun=True, verbose=False)
+        mock_out.side_effect = [
+            json.dumps([{'name': 'young-bucket', 'creation_time': '2026-12-11T13:00:00Z'}]).encode(),
+            b'\n',
+        ]
+        gcp_janitor.clean_gcs_buckets('proj', self.age, skip_age_check=True)
+        mock_call.assert_not_called()
+
+    @mock.patch.object(gcp_janitor.subprocess, 'check_output')
+    @mock.patch.object(gcp_janitor, 'api_enabled', return_value=False)
+    def test_storage_api_disabled(self, _mock_api, mock_out):
+        gcp_janitor.clean_gcs_buckets('proj', self.age, skip_age_check=False)
+        mock_out.assert_not_called()
 
 
 if __name__ == '__main__':

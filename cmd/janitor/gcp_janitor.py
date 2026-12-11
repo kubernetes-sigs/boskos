@@ -867,10 +867,10 @@ def clean_gcs_buckets(project, age, skip_age_check):
     cmd = [
         'gcloud', 'storage', 'buckets', 'list',
         '--project=%s' % project,
-        '--format=json',
+        '--format=json(name,creation_time.date(tz=UTC))',
     ]
     log('running %s' % cmd)
-    buckets = json.loads(subprocess.check_output(cmd) or '[]')
+    buckets = json.loads(subprocess.check_output(cmd).strip() or b'[]')
 
     for bucket in buckets:
         name = bucket.get('name', '')
@@ -879,9 +879,11 @@ def clean_gcs_buckets(project, age, skip_age_check):
 
         if not skip_age_check:
             created_str = bucket.get('creation_time') or bucket.get('timeCreated') or ''
-            if len(created_str) < 19:
+            try:
+                created = datetime.datetime.strptime(created_str[:19], '%Y-%m-%dT%H:%M:%S')
+            except ValueError:
+                log('Skipping bucket %s with unparseable creation_time %r' % (name, created_str))
                 continue
-            created = datetime.datetime.strptime(created_str[:19], '%Y-%m-%dT%H:%M:%S')
             if created >= age:
                 continue
 
@@ -892,11 +894,13 @@ def clean_gcs_buckets(project, age, skip_age_check):
             '--format=json',
         ]
         log('running %s' % ac_list_cmd)
+        caches = []
         try:
-            caches = json.loads(subprocess.check_output(ac_list_cmd) or '[]')
-        except subprocess.CalledProcessError as exc:
+            caches = json.loads(subprocess.check_output(ac_list_cmd).strip() or b'[]')
+        except (subprocess.CalledProcessError, ValueError) as exc:
+            # Fall through to rm -r (e.g. Zonal Buckets don't support AnywhereCache;
+            # GCS still rejects bucket deletion if an active cache exists).
             log('Failed to list AnywhereCaches for bucket %s: %r' % (name, exc))
-            continue
 
         if caches:
             for cache in caches:
@@ -904,7 +908,11 @@ def clean_gcs_buckets(project, age, skip_age_check):
                 if state not in ('running', 'paused'):
                     log('Skipping AnywhereCache %s in state %s' % (cache.get('id', name), state))
                     continue
-                cache_id = cache.get('id') or '%s/%s' % (name, cache.get('anywhere_cache_id', ''))
+                cache_id = cache.get('id')
+                if not cache_id and cache.get('anywhere_cache_id'):
+                    cache_id = '%s/%s' % (name, cache['anywhere_cache_id'])
+                if not cache_id:
+                    continue
                 disable_cmd = [
                     'gcloud', 'storage', 'buckets', 'anywhere-caches', 'disable',
                     cache_id,
