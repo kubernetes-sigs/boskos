@@ -862,7 +862,7 @@ def api_enabled(project, api):
     return False
 
 
-def clean_gcs_buckets(project, age, skip_age_check, bucket_prefix=GCSFUSE_AC_BUCKET_PREFIX):
+def clean_anywhere_cache_gcs_buckets(project, age, skip_age_check, bucket_prefix=GCSFUSE_AC_BUCKET_PREFIX):
     """Clean up stale GCS buckets matching bucket_prefix and disable active AnywhereCaches."""
     if not bucket_prefix or not api_enabled(project, 'storage.googleapis.com'):
         return
@@ -1015,7 +1015,7 @@ def main(project, days, hours, filt, rate_limit, service_account, additional_zon
 
     # try to clean stale GCSFuse AnywhereCache buckets.
     try:
-        clean_gcs_buckets(project, age, skip_age_check)
+        clean_anywhere_cache_gcs_buckets(project, age, skip_age_check)
     except Exception as exc:
         print('Fail to clean up GCS buckets from project %r: %r' % (project, exc), file=sys.stderr)
 

@@ -35,7 +35,7 @@ class CleanGCSBucketsTest(unittest.TestCase):
     @mock.patch.object(gcp_janitor.subprocess, 'check_call')
     @mock.patch.object(gcp_janitor.subprocess, 'check_output')
     @mock.patch.object(gcp_janitor, 'api_enabled', return_value=True)
-    def test_clean_gcs_buckets(self, _mock_api, mock_out, mock_call):
+    def test_clean_anywhere_cache_gcs_buckets(self, _mock_api, mock_out, mock_call):
         buckets = [
             {'name': 'other-bucket', 'creation_time': '2026-12-10T00:00:00Z'},
             {'name': PREFIX + 'young', 'creation_time': '2026-12-11T13:00:00Z'},
@@ -65,7 +65,7 @@ class CleanGCSBucketsTest(unittest.TestCase):
 
         mock_out.side_effect = fake_output
 
-        gcp_janitor.clean_gcs_buckets('proj', self.age, skip_age_check=False, bucket_prefix=PREFIX)
+        gcp_janitor.clean_anywhere_cache_gcs_buckets('proj', self.age, skip_age_check=False, bucket_prefix=PREFIX)
 
         self.assertEqual(mock_call.call_args_list, [
             mock.call([
@@ -95,13 +95,13 @@ class CleanGCSBucketsTest(unittest.TestCase):
             json.dumps([{'name': PREFIX + 'young', 'creation_time': '2026-12-11T13:00:00Z'}]).encode(),
             b'\n',
         ]
-        gcp_janitor.clean_gcs_buckets('proj', self.age, skip_age_check=True, bucket_prefix=PREFIX)
+        gcp_janitor.clean_anywhere_cache_gcs_buckets('proj', self.age, skip_age_check=True, bucket_prefix=PREFIX)
         mock_call.assert_not_called()
 
     @mock.patch.object(gcp_janitor.subprocess, 'check_output')
     @mock.patch.object(gcp_janitor, 'api_enabled', return_value=False)
     def test_storage_api_disabled(self, _mock_api, mock_out):
-        gcp_janitor.clean_gcs_buckets('proj', self.age, skip_age_check=False, bucket_prefix=PREFIX)
+        gcp_janitor.clean_anywhere_cache_gcs_buckets('proj', self.age, skip_age_check=False, bucket_prefix=PREFIX)
         mock_out.assert_not_called()
 
 
