@@ -859,13 +859,14 @@ def api_enabled(project, api):
     return False
 
 
-def clean_gcs_buckets(project, age, skip_age_check):
-    """Clean up stale GCS buckets and disable any active AnywhereCaches on them."""
-    if not api_enabled(project, 'storage.googleapis.com'):
+def clean_gcs_buckets(project, age, skip_age_check, bucket_prefix):
+    """Clean up stale GCS buckets matching bucket_prefix and disable active AnywhereCaches."""
+    if not bucket_prefix or not api_enabled(project, 'storage.googleapis.com'):
         return
 
     cmd = [
         'gcloud', 'storage', 'buckets', 'list',
+        'gs://%s*' % bucket_prefix,
         '--project=%s' % project,
         '--format=json(name,creation_time.date(tz=UTC))',
     ]
@@ -874,7 +875,9 @@ def clean_gcs_buckets(project, age, skip_age_check):
 
     for bucket in buckets:
         name = bucket.get('name', '')
-        if not name or name.endswith('.appspot.com') or name.endswith('_cloudbuild') or name.startswith('gcr.'):
+        if not name or not name.startswith(bucket_prefix):
+            continue
+        if name.endswith('.appspot.com') or name.endswith('_cloudbuild') or name.startswith('gcr.'):
             continue
 
         if not skip_age_check:
@@ -941,7 +944,7 @@ def clean_gcs_buckets(project, age, skip_age_check):
                 log('Failed to delete bucket %s: %r' % (name, exc))
 
 
-def main(project, days, hours, filt, rate_limit, service_account, additional_zones, set_as_quota_project, clean_gcs_buckets_flag=False):
+def main(project, days, hours, filt, rate_limit, service_account, additional_zones, set_as_quota_project, gcs_bucket_prefix=''):
     """ Clean up resources from a gcp project based on it's creation time
 
     Args:
@@ -1007,10 +1010,10 @@ def main(project, days, hours, filt, rate_limit, service_account, additional_zon
         err |= 1  # keep cleaning the other resource
         print('Fail to clean up network peerings from project %r' % project, file=sys.stderr)
 
-    # try to clean stale GCS buckets (opt-in).
-    if clean_gcs_buckets_flag:
+    # try to clean stale GCS buckets matching prefix (opt-in).
+    if gcs_bucket_prefix:
         try:
-            clean_gcs_buckets(project, age, skip_age_check)
+            clean_gcs_buckets(project, age, skip_age_check, gcs_bucket_prefix)
         except Exception as exc:
             print('Fail to clean up GCS buckets from project %r: %r' % (project, exc), file=sys.stderr)
 
@@ -1076,10 +1079,9 @@ if __name__ == '__main__':
         action='store_true',
         help='Set the to-be-cleaned project as the quota project')
     PARSER.add_argument(
-        '--clean_gcs_buckets',
-        default=False,
-        action='store_true',
-        help='Clean stale GCS buckets and disable active AnywhereCaches')
+        '--gcs_bucket_prefix',
+        default='',
+        help='If set, clean stale GCS buckets matching this prefix and disable active AnywhereCaches')
     ARGS = PARSER.parse_args()
 
     # We want to allow --days=0 and --hours=0, so check against None instead.
@@ -1089,4 +1091,4 @@ if __name__ == '__main__':
 
     main(ARGS.project, ARGS.days or 0, ARGS.hours or 0, ARGS.filter,
          ARGS.ratelimit, ARGS.service_account, ARGS.additional_zones,
-         ARGS.set_as_quota_project, ARGS.clean_gcs_buckets)
+         ARGS.set_as_quota_project, ARGS.gcs_bucket_prefix)
