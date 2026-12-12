@@ -31,6 +31,9 @@ LUSTRE_REGEX = 'lustre-.*'
 LUSTRE_MULTINIC_SUBNET = 'multinic-subnet'
 LUSTRE_SUBNET = "lustre-network"
 
+# GCSFuse CSI Constants
+GCSFUSE_AC_BUCKET_PREFIX = 'gcsfuse-profiles-ac-'
+
 # A resource that need to be cleared.
 # Any names in preserved_names will never be deleted.
 Resource = collections.namedtuple(
@@ -859,6 +862,91 @@ def api_enabled(project, api):
     return False
 
 
+def clean_anywhere_cache_gcs_buckets(project, age, skip_age_check, bucket_prefix=GCSFUSE_AC_BUCKET_PREFIX):
+    """Clean up stale GCS buckets matching bucket_prefix and disable active AnywhereCaches."""
+    if not bucket_prefix or not api_enabled(project, 'storage.googleapis.com'):
+        return
+
+    cmd = [
+        'gcloud', 'storage', 'buckets', 'list',
+        'gs://%s*' % bucket_prefix,
+        '--project=%s' % project,
+        '--format=json(name,creation_time.date(tz=UTC))',
+    ]
+    log('running %s' % cmd)
+    buckets = json.loads(subprocess.check_output(cmd).strip() or b'[]')
+
+    for bucket in buckets:
+        name = bucket.get('name', '')
+        if not name or not name.startswith(bucket_prefix):
+            continue
+        if name.endswith('.appspot.com') or name.endswith('_cloudbuild') or name.startswith('gcr.'):
+            continue
+
+        if not skip_age_check:
+            created_str = bucket.get('creation_time') or bucket.get('timeCreated') or ''
+            try:
+                created = datetime.datetime.strptime(created_str[:19], '%Y-%m-%dT%H:%M:%S')
+            except ValueError:
+                log('Skipping bucket %s with unparseable creation_time %r' % (name, created_str))
+                continue
+            if created >= age:
+                continue
+
+        ac_list_cmd = [
+            'gcloud', 'storage', 'buckets', 'anywhere-caches', 'list',
+            'gs://%s' % name,
+            '--project=%s' % project,
+            '--format=json',
+        ]
+        log('running %s' % ac_list_cmd)
+        caches = []
+        try:
+            caches = json.loads(subprocess.check_output(ac_list_cmd).strip() or b'[]')
+        except (subprocess.CalledProcessError, ValueError) as exc:
+            # Fall through to rm -r (e.g. Zonal Buckets don't support AnywhereCache;
+            # GCS still rejects bucket deletion if an active cache exists).
+            log('Failed to list AnywhereCaches for bucket %s: %r' % (name, exc))
+
+        if caches:
+            for cache in caches:
+                state = (cache.get('state') or '').lower()
+                if state not in ('running', 'paused'):
+                    log('Skipping AnywhereCache %s in state %s' % (cache.get('id', name), state))
+                    continue
+                cache_id = cache.get('id')
+                if not cache_id and cache.get('anywhere_cache_id'):
+                    cache_id = '%s/%s' % (name, cache['anywhere_cache_id'])
+                if not cache_id:
+                    continue
+                disable_cmd = [
+                    'gcloud', 'storage', 'buckets', 'anywhere-caches', 'disable',
+                    cache_id,
+                    '--project=%s' % project,
+                ]
+                log('%sCall %r' % ('[DRYRUN] ' if ARGS.dryrun else '', disable_cmd))
+                if not ARGS.dryrun:
+                    try:
+                        subprocess.check_call(disable_cmd)
+                    except subprocess.CalledProcessError as exc:
+                        log('Failed to disable AnywhereCache %s: %r' % (cache_id, exc))
+            # Leave bucket for a later janitor pass once GCS removes the cache.
+            continue
+
+        delete_cmd = [
+            'gcloud', 'storage', 'rm', '-r',
+            'gs://%s' % name,
+            '--project=%s' % project,
+            '--quiet',
+        ]
+        log('%sCall %r' % ('[DRYRUN] ' if ARGS.dryrun else '', delete_cmd))
+        if not ARGS.dryrun:
+            try:
+                subprocess.check_call(delete_cmd)
+            except subprocess.CalledProcessError as exc:
+                log('Failed to delete bucket %s: %r' % (name, exc))
+
+
 def main(project, days, hours, filt, rate_limit, service_account, additional_zones, set_as_quota_project):
     """ Clean up resources from a gcp project based on it's creation time
 
@@ -924,6 +1012,12 @@ def main(project, days, hours, filt, rate_limit, service_account, additional_zon
     except Exception:
         err |= 1  # keep cleaning the other resource
         print('Fail to clean up network peerings from project %r' % project, file=sys.stderr)
+
+    # try to clean stale GCSFuse AnywhereCache buckets.
+    try:
+        clean_anywhere_cache_gcs_buckets(project, age, skip_age_check)
+    except Exception as exc:
+        print('Fail to clean up GCS buckets from project %r: %r' % (project, exc), file=sys.stderr)
 
     zones = BASE_ZONES + additional_zones
     gkehub_apis = {'gkehub.googleapis.com', 'staging-gkehub.sandbox.googleapis.com', 'autopush-gkehub.sandbox.googleapis.com'}
